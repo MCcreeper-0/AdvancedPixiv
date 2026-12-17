@@ -1,5 +1,7 @@
 # AdvancedPixiv
 
+[中文](./README.md) | **English**
+
 **Making Pixiv a little more convenient.**
 
 AdvancedPixiv is a lightweight, dependency-free browser userscript that enhances everyday browsing, collecting, and searching on Pixiv. It adds:
