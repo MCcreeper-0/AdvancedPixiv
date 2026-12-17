@@ -1,5 +1,7 @@
 # AdvancedPixiv
 
+**中文** | [English](./README.en.md)
+
 **让 Pixiv 更好用一点。**
 
 AdvancedPixiv 是一款轻量、零外部依赖的浏览器用户脚本（UserScript），面向日常浏览、收藏与搜索场景，为 Pixiv 网页版补上几个实用功能：
