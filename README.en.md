@@ -7,6 +7,7 @@
 AdvancedPixiv is a lightweight, dependency-free browser userscript that enhances everyday browsing, collecting, and searching on Pixiv. It adds:
 
 - One-click artwork image downloads with automatic multi-page packaging
+- One-click Ugoira-to-GIF conversion
 - Direct access to restricted browsing-history entries
 - Quick search by numeric PID for artworks and users
 - Tag-based quick search with favorites management and import from Pixiv's favorite tags
@@ -36,7 +37,7 @@ Please read this before using AdvancedPixiv. By installing or using the script, 
 A download button is added to the lower-left corner of illustration and manga artwork pages.
 
 - Single-image artworks are downloaded directly. Multi-page artworks are automatically packaged as **ZIP** by default, or **TAR** if configured, before saving.
-- Ugoira animations are detected; the button clearly indicates that downloading them is currently unsupported.
+- Ugoira animations are automatically encoded to **GIF** by the script (built-in, dependency-free encoder). If the `ENCODE_UGOIRA_GIF` option is disabled, the original frame archive (`.zip`) and frame sequence info (`.json`) are downloaded instead, so you can encode lossless animations (e.g. webp) with other tools.
 - A simple task queue is included: up to two downloads run at the same time, and the task panel lets you view progress, cancel tasks, retry failed ones, and clear completed records.
 - Image retrieval uses multiple fallback strategies so it can better cope with dynamic page changes and loading behavior.
 
@@ -110,7 +111,7 @@ Pixiv's own "Favorite Tags" can be imported with one click:
 ### Installation
 
 1. Install a userscript manager such as [Tampermonkey](https://www.tampermonkey.net/) or Violentmonkey.
-2. Add `AdvancedPixiv_v4.8.0.js` to the manager and enable it.
+2. Add `AdvancedPixiv_v5.1.0.js` to the manager and enable it.
 3. Open [pixiv.net](https://www.pixiv.net/) and use the features on artwork pages, the history page, or the search box.
 
 > The userscript manager must support `GM_xmlhttpRequest` for downloading image resources.
@@ -127,7 +128,7 @@ Pixiv's own "Favorite Tags" can be imported with one click:
 
 ## ⚙️ Personalization
 
-Three common configuration options are available at the top of the script. Edit and save the script for the changes to take effect:
+Four common configuration options are available at the top of the script. Edit and save the script for the changes to take effect:
 
 ```js
 // Multi-page packaging format: 'zip' (default) or 'tar'
@@ -138,6 +139,9 @@ const SAVE_TAG_FAVORITES = true;
 
 // Whether to show special tags such as Original, AI-generated, and R-18
 const SHOW_SPECIAL_TAGS = false;
+
+// Whether to automatically encode Ugoira animations to GIF (disable to download original frames ZIP + JSON)
+const ENCODE_UGOIRA_GIF = true;
 ```
 
 | Option | Values | Purpose |
@@ -145,6 +149,7 @@ const SHOW_SPECIAL_TAGS = false;
 | `ARCHIVE_FORMAT` | `zip` / `tar` | Packaging format for multi-page artworks |
 | `SAVE_TAG_FAVORITES` | `true` / `false` | Whether favorite tags persist across refreshes |
 | `SHOW_SPECIAL_TAGS` | `true` / `false` | Whether special tags are shown in the tag list |
+| `ENCODE_UGOIRA_GIF` | `true` / `false` | Whether Ugoira is auto-encoded to GIF (off downloads original frames + JSON) |
 
 > If an unrecognized value is entered, the script falls back to a safe default and prints a warning in the console.
 
@@ -152,7 +157,7 @@ const SHOW_SPECIAL_TAGS = false;
 
 ## ⚠️ Known Limitations
 
-- **Ugoira animation downloads are not currently supported.** The script detects them and shows a clear notice.
+- **Ugoira animations are encoded to GIF by default** (256-color palette, which may not be lossless). For lossless animation, disable `ENCODE_UGOIRA_GIF` to download the original frames and encode them with other tools (e.g. webp).
 - **Novel browsing-history records cannot currently be unlocked.**
 - Features depend on Pixiv's current page structure. Some features may need adaptation after Pixiv updates its site. You can report issues through the debugging interfaces or the feedback channel.
 - Packaging uses a built-in implementation with no compression and does not currently support extended formats such as ZIP64.
@@ -177,10 +182,10 @@ The following state interfaces are available in the browser developer tools Cons
 ## 📌 Project Information
 
 - **Project**: AdvancedPixiv
-- **Current Version**: `4.8.0`
+- **Current Version**: `5.1.0`
 - **Platform**: Pixiv Web
 - **Type**: Browser userscript
-- **Authors**: MCcreeper_0, DeepSeek
+- **Authors**: MCcreeper_0, DeepSeek, ChatGPT
 
 ---
 
