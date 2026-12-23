@@ -7,6 +7,7 @@
 AdvancedPixiv 是一款轻量、零外部依赖的浏览器用户脚本（UserScript），面向日常浏览、收藏与搜索场景，为 Pixiv 网页版补上几个实用功能：
 
 - 作品图片一键下载，多页自动打包
+- 动图（Ugoira）作品一键转换为 GIF 下载
 - 浏览历史中被限制的记录可以直接点进作品
 - 输入纯数字 PID 快速直达作品或用户主页
 - 在作品页或搜索面板里勾选标签组合搜索，还能收藏和管理常用标签
@@ -36,7 +37,7 @@ AdvancedPixiv 是一款轻量、零外部依赖的浏览器用户脚本（UserSc
 在插画 / 漫画作品页左下角提供下载按钮，点击即可保存。
 
 - 单张作品直接下载原图，多页作品自动打成 **ZIP**（默认）或 **TAR** 压缩包后保存。
-- 自动识别动图（Ugoira）作品，暂不支持下载时按钮会给出明确提示。
+- 动图（Ugoira）作品会由脚本自动编码为 **GIF** 下载（内置零依赖编码器）；若关闭配置 `ENCODE_UGOIRA_GIF`，则直接下载原始帧压缩包（`.zip`）与帧序列信息（`.json`），便于用其他工具编码为无损动图（如 webp）。
 - 自带简易任务队列：最多同时下载两个任务，任务面板可以查看进度、取消任务、重试失败任务和清理已完成记录。
 - 获取图片时做了多级尝试，能适应页面切换与结构变化，尽量保证在动态加载的页面上也能正常工作。
 
@@ -110,7 +111,7 @@ Pixiv 官方自带的「喜欢的标签」也支持一键导入：
 ### 安装
 
 1. 安装用户脚本管理器（如 [Tampermonkey](https://www.tampermonkey.net/) 或 Violentmonkey）。
-2. 将 `AdvancedPixiv_v4.8.0.js` 添加到脚本管理器并启用。
+2. 将 `AdvancedPixiv_v5.1.0.js` 添加到脚本管理器并启用。
 3. 打开 [pixiv.net](https://www.pixiv.net/)，进入作品页、历史页或搜索框即可使用。
 
 > 脚本需要管理器支持 `GM_xmlhttpRequest`（用于下载图片资源）。
@@ -127,7 +128,7 @@ Pixiv 官方自带的「喜欢的标签」也支持一键导入：
 
 ## ⚙️ 个性化配置
 
-脚本顶部提供三项常用配置，修改并保存即可生效：
+脚本顶部提供四项常用配置，修改并保存即可生效：
 
 ```js
 // 多图打包格式：'zip'（默认）或 'tar'
@@ -138,6 +139,9 @@ const SAVE_TAG_FAVORITES = true;
 
 // 是否显示特殊标签（如原创、AI生成、R-18 等）
 const SHOW_SPECIAL_TAGS = false;
+
+// 是否自动将动图编码为 GIF（关闭后直接下载原始帧 ZIP 与帧序列 JSON）
+const ENCODE_UGOIRA_GIF = true;
 ```
 
 | 配置项 | 可选值 | 作用 |
@@ -145,6 +149,7 @@ const SHOW_SPECIAL_TAGS = false;
 | `ARCHIVE_FORMAT` | `zip` / `tar` | 多页作品的打包格式 |
 | `SAVE_TAG_FAVORITES` | `true` / `false` | 标签收藏是否跨刷新持久保存 |
 | `SHOW_SPECIAL_TAGS` | `true` / `false` | 是否在标签列表中显示特殊标签 |
+| `ENCODE_UGOIRA_GIF` | `true` / `false` | 动图是否自动编码为 GIF；关闭则下载原始帧与帧信息 |
 
 > 如果填入了无法识别的值，脚本会自动回落到安全默认值，并在控制台给出提醒。
 
@@ -152,7 +157,7 @@ const SHOW_SPECIAL_TAGS = false;
 
 ## ⚠️ 已知限制
 
-- **暂不支持下载 Ugoira 动图**，脚本会识别并明确提示。
+- **动图默认编码为 GIF**（256 色调色板，可能非无损）；如需无损动图，可关闭 `ENCODE_UGOIRA_GIF` 下载原始帧后用其他工具（如 webp）自行编码。
 - **暂不支持解锁小说类浏览历史记录**。
 - 功能依赖 Pixiv 当前的页面结构；站点改版后部分功能可能需要适配，可通过调试接口或反馈渠道告知。
 - 打包采用内置实现，为无压缩存储，暂不支持 ZIP64 等扩展格式。
@@ -177,10 +182,10 @@ const SHOW_SPECIAL_TAGS = false;
 ## 📌 项目信息
 
 - **项目名称**：AdvancedPixiv
-- **当前版本**：`4.8.0`
+- **当前版本**：`5.1.0`
 - **运行平台**：Pixiv 网页版
 - **项目类型**：浏览器用户脚本（UserScript）
-- **作者**：MCcreeper_0、DeepSeek
+- **作者**：MCcreeper_0、DeepSeek、ChatGPT
 
 ---
 
