@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         AdvancedPixiv
 // @namespace    https://pixiv.net/
-// @version      4.8.0
-// @description  为Pixiv插画/漫画作品页提供图片下载-自动打包多图-自动探测作品类型（暂不支持动图） / 解锁浏览历史记录跳转限制 / PID搜索功能 / Tag快速搜索
-// @author       MCcreeper_0, DeepSeek
+// @version      5.1.0
+// @description  为Pixiv插画/漫画作品页提供图片下载-自动打包多图-自动编码动图为gif / 解锁浏览历史记录跳转限制 / PID搜索功能 / Tag快速搜索
+// @author       MCcreeper_0, DeepSeek, ChatGPT
 // @match        https://www.pixiv.net/*
 // @grant        GM_xmlhttpRequest
 // @connect      i.pximg.net
@@ -30,6 +30,10 @@
 
   // 是否在按标签搜索中显示特殊标签（如：原创、AI生成、R-18等）
   const SHOW_SPECIAL_TAGS = false; // Boolean: true/false / String: 'true'/'false'/'1'/'0'
+
+  // 是否自动将动图（Ugoira）编码为 GIF；关闭后直接下载原始帧压缩包(.zip)与帧序列信息(.json)，
+  // 便于使用其他工具编码为无损动图（如 webp）
+  const ENCODE_UGOIRA_GIF = true; // Boolean: true/false / String: 'true'/'false'/'1'/'0'
 
   /* =========================================================
    * 外部 DOM 依赖
@@ -162,6 +166,27 @@
       SHOW_SPECIAL_TAGS,
       '→ 生效值:',
       SHOW_SPECIAL_TAGS_RESOLVED
+    );
+  }
+
+  // ENCODE_UGOIRA_GIF 规范化（默认 true：自动编码 GIF）
+  const ENCODE_UGOIRA_GIF_RESOLVED = (() => {
+    if (ENCODE_UGOIRA_GIF === true || ENCODE_UGOIRA_GIF === false) {
+      return ENCODE_UGOIRA_GIF;
+    }
+    const s = String(ENCODE_UGOIRA_GIF).toLowerCase();
+    if (s === 'false' || s === '0') return false;
+    if (s === 'true' || s === '1') return true;
+    // 无法识别：默认回落 true（保持自动编码 GIF）
+    return true;
+  })();
+
+  if (typeof ENCODE_UGOIRA_GIF !== 'boolean') {
+    warn(
+      'ENCODE_UGOIRA_GIF 建议使用布尔值，当前值:',
+      ENCODE_UGOIRA_GIF,
+      '→ 生效值:',
+      ENCODE_UGOIRA_GIF_RESOLVED
     );
   }
 
@@ -589,6 +614,689 @@
     setTimeout(() => URL.revokeObjectURL(url), 20000);
   }
 
+  /* =========================================================
+   * 模块 A 扩展：动图（Ugoira）转 GIF 下载
+   * 复用本模块既有的 crc32 / saveBlob / sleep / log 等能力，
+   * 不引入任何外部依赖。
+   * 特别鸣谢GPT提供的动图下载思路与测试代码
+   * ========================================================= */
+
+  const UGOIRA_GIF_MAX_PIXELS = 40000000;
+  const UGOIRA_GIF_YIELD_PIXELS = 300000;
+
+  function throwIfCanceled(task) {
+    if (task && task.canceled) throw Object.assign(new Error('canceled'), { aborted: true });
+  }
+
+  // 获取动图元数据（原始 ZIP 地址 + 帧列表与时延）
+  function fetchUgoiraMeta(pid) {
+    return new Promise((resolve, reject) => {
+      const url = `https://www.pixiv.net/ajax/illust/${encodeURIComponent(pid)}/ugoira_meta?lang=zh`;
+      const state = { settled: false };
+      const finish = (fn, val) => { if (state.settled) return; state.settled = true; fn(val); };
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url,
+        responseType: 'json',
+        timeout: 120000,
+        headers: {
+          Accept: 'application/json, text/plain, */*',
+          Referer: `https://www.pixiv.net/artworks/${pid}`,
+        },
+        onload: (r) => {
+          if (r.status < 200 || r.status >= 300) {
+            finish(reject, Object.assign(new Error(`HTTP ${r.status}`), { status: r.status }));
+            return;
+          }
+          let result = r.response;
+          if (!result || typeof result !== 'object') {
+            try { result = JSON.parse(r.responseText || ''); }
+            catch (e) { finish(reject, new Error('动图元数据不是有效 JSON')); return; }
+          }
+          if (!result || result.error || !result.body) {
+            finish(reject, new Error((result && result.message) || 'Pixiv 未返回动图元数据'));
+            return;
+          }
+          const body = result.body;
+          const zipUrl = body.originalSrc || body.src;
+          if (typeof zipUrl !== 'string' || !/^https:\/\//i.test(zipUrl)) {
+            finish(reject, new Error('元数据中没有有效的动图 ZIP 地址'));
+            return;
+          }
+          if (!Array.isArray(body.frames) || body.frames.length === 0) {
+            finish(reject, new Error('元数据中没有有效的帧列表'));
+            return;
+          }
+          finish(resolve, {
+            pid,
+            zipUrl,
+            frames: body.frames.map((frame) => ({
+              file: String(frame.file || ''),
+              delay: Math.max(0, Number(frame.delay) || 0),
+            })),
+            mimeType: body.mime_type || '',
+          });
+        },
+        onerror: () => finish(reject, Object.assign(new Error('网络请求失败'), { network: true })),
+        ontimeout: () => finish(reject, Object.assign(new Error('请求超时'), { network: true, timeout: true })),
+        onabort: () => finish(reject, Object.assign(new Error('请求已取消'), { aborted: true })),
+      });
+    });
+  }
+
+  // 下载动图 ZIP 资源（受任务取消控制）
+  function downloadUgoiraZip(url, pid, task) {
+    return new Promise((resolve, reject) => {
+      const state = { settled: false, req: null };
+      const abortFn = () => {
+        try { if (state.req && typeof state.req.abort === 'function') state.req.abort(); }
+        catch (e) { /* ignore */ }
+      };
+      const finish = (fn, val) => {
+        if (state.settled) return;
+        state.settled = true;
+        if (task && task._abort === abortFn) task._abort = null;
+        fn(val);
+      };
+      if (task) task._abort = abortFn;
+      state.req = GM_xmlhttpRequest({
+        method: 'GET',
+        url,
+        responseType: 'arraybuffer',
+        timeout: 120000,
+        headers: {
+          Accept: 'application/zip, application/octet-stream, */*',
+          Referer: `https://www.pixiv.net/artworks/${pid}`,
+        },
+        onload: (r) => {
+          if (r.status >= 200 && r.status < 300) finish(resolve, new Uint8Array(r.response));
+          else finish(reject, Object.assign(new Error(`HTTP ${r.status}`), { status: r.status }));
+        },
+        onerror: () => finish(reject, Object.assign(new Error('网络请求失败'), { network: true })),
+        ontimeout: () => finish(reject, Object.assign(new Error('请求超时'), { network: true, timeout: true })),
+        onabort: () => finish(reject, Object.assign(new Error('请求已取消'), { aborted: true })),
+      });
+      if (task && task.canceled) abortFn();
+    });
+  }
+
+  // 解析 ZIP 中央目录（支持 Store(0)/Deflate(8)，不支持加密与 ZIP64）
+  function parseZipDirectory(zipBytes) {
+    if (!(zipBytes instanceof Uint8Array) || zipBytes.length < 22) {
+      throw new Error('ZIP 数据太短或格式无效');
+    }
+
+    const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+    const minOffset = Math.max(0, zipBytes.length - 22 - 0xffff);
+    let eocdOffset = -1;
+
+    for (let offset = zipBytes.length - 22; offset >= minOffset; offset -= 1) {
+      if (view.getUint32(offset, true) === 0x06054b50) {
+        const commentLength = view.getUint16(offset + 20, true);
+        if (offset + 22 + commentLength === zipBytes.length) { eocdOffset = offset; break; }
+      }
+    }
+
+    if (eocdOffset < 0) throw new Error('找不到 ZIP 中央目录结束标记');
+
+    const diskNumber = view.getUint16(eocdOffset + 4, true);
+    const centralDisk = view.getUint16(eocdOffset + 6, true);
+    const entriesOnDisk = view.getUint16(eocdOffset + 8, true);
+    const entryCount = view.getUint16(eocdOffset + 10, true);
+    const centralSize = view.getUint32(eocdOffset + 12, true);
+    const centralOffset = view.getUint32(eocdOffset + 16, true);
+
+    if (diskNumber !== 0 || centralDisk !== 0 || entriesOnDisk !== entryCount) {
+      throw new Error('不支持分卷 ZIP 文件');
+    }
+    if (entryCount === 0xffff || centralSize === 0xffffffff || centralOffset === 0xffffffff) {
+      throw new Error('暂不支持 ZIP64 动图压缩包');
+    }
+    if (centralOffset + centralSize > zipBytes.length) {
+      throw new Error('ZIP 中央目录位置超出文件范围');
+    }
+
+    const decoder = new TextDecoder('utf-8');
+    const entries = new Map();
+    let offset = centralOffset;
+    const centralEnd = centralOffset + centralSize;
+
+    for (let index = 0; index < entryCount; index += 1) {
+      if (offset + 46 > centralEnd || view.getUint32(offset, true) !== 0x02014b50) {
+        throw new Error(`ZIP 中央目录损坏（条目 ${index + 1}）`);
+      }
+
+      const flags = view.getUint16(offset + 8, true);
+      const method = view.getUint16(offset + 10, true);
+      const checksum = view.getUint32(offset + 16, true);
+      const compressedSize = view.getUint32(offset + 20, true);
+      const uncompressedSize = view.getUint32(offset + 24, true);
+      const nameLength = view.getUint16(offset + 28, true);
+      const extraLength = view.getUint16(offset + 30, true);
+      const commentLength = view.getUint16(offset + 32, true);
+      const diskStart = view.getUint16(offset + 34, true);
+      const localOffset = view.getUint32(offset + 42, true);
+      const nameStart = offset + 46;
+      const nextOffset = nameStart + nameLength + extraLength + commentLength;
+
+      if (nextOffset > centralEnd) throw new Error('ZIP 文件名或扩展字段超出中央目录范围');
+
+      const name = decoder.decode(zipBytes.subarray(nameStart, nameStart + nameLength));
+
+      if (diskStart !== 0) throw new Error('不支持跨磁盘 ZIP 条目');
+      if (flags & 0x0001) throw new Error('动图 ZIP 使用了加密，无法解压');
+      if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localOffset === 0xffffffff) {
+        throw new Error('暂不支持 ZIP64 文件条目');
+      }
+
+      if (!name.endsWith('/')) {
+        if (localOffset + 30 > zipBytes.length || view.getUint32(localOffset, true) !== 0x04034b50) {
+          throw new Error(`ZIP 本地文件头损坏：${name}`);
+        }
+        const localNameLength = view.getUint16(localOffset + 26, true);
+        const localExtraLength = view.getUint16(localOffset + 28, true);
+        const dataOffset = localOffset + 30 + localNameLength + localExtraLength;
+        if (dataOffset + compressedSize > zipBytes.length) {
+          throw new Error(`ZIP 文件数据超出范围：${name}`);
+        }
+        entries.set(name, { name, flags, method, checksum, compressedSize, uncompressedSize, dataOffset });
+      }
+
+      offset = nextOffset;
+    }
+
+    if (entries.size === 0) throw new Error('ZIP 中没有可用的动图帧');
+    return entries;
+  }
+
+  // 原生 DEFLATE 解压（无第三方库）
+  async function inflateRaw(compressedBytes) {
+    if (typeof DecompressionStream !== 'function') {
+      throw new Error('当前浏览器不支持原生 DEFLATE 解压接口，请升级浏览器');
+    }
+    let decompressor;
+    try { decompressor = new DecompressionStream('deflate-raw'); }
+    catch (e) { throw new Error('当前浏览器不支持 deflate-raw 解压格式，请升级 Chrome / Edge'); }
+    const stream = new Blob([compressedBytes]).stream().pipeThrough(decompressor);
+    const outputBuffer = await new Response(stream).arrayBuffer();
+    return new Uint8Array(outputBuffer);
+  }
+
+  async function extractZipEntry(zipBytes, entry) {
+    const compressedBytes = zipBytes.subarray(entry.dataOffset, entry.dataOffset + entry.compressedSize);
+    let output;
+    if (entry.method === 0) output = compressedBytes.slice();
+    else if (entry.method === 8) output = await inflateRaw(compressedBytes);
+    else throw new Error(`不支持 ZIP 压缩方式 ${entry.method}：${entry.name}`);
+
+    if (output.length !== entry.uncompressedSize) {
+      output = null;
+      throw new Error(`解压长度校验失败：${entry.name}`);
+    }
+    if (crc32(output) !== entry.checksum) {
+      output = null;
+      throw new Error(`CRC32 校验失败：${entry.name}`);
+    }
+    return output;
+  }
+
+  function findZipEntry(entries, frameName) {
+    const normalizedName = String(frameName || '').replace(/\\/g, '/');
+    let entry = entries.get(normalizedName);
+    if (entry) return entry;
+    const baseName = normalizedName.split('/').pop();
+    for (const [name, candidate] of entries) {
+      if (name === baseName || name.endsWith(`/${baseName}`)) return candidate;
+    }
+    return null;
+  }
+
+  async function decodeFrame(frameBlob) {
+    if (typeof createImageBitmap === 'function') return createImageBitmap(frameBlob);
+    return new Promise((resolve, reject) => {
+      const image = new Image();
+      const objectUrl = URL.createObjectURL(frameBlob);
+      image.onload = () => { URL.revokeObjectURL(objectUrl); resolve(image); };
+      image.onerror = () => { URL.revokeObjectURL(objectUrl); reject(new Error('动图帧图片解码失败')); };
+      image.src = objectUrl;
+    });
+  }
+
+  function getImageSize(image) {
+    return {
+      width: image.width || image.naturalWidth || 0,
+      height: image.height || image.naturalHeight || 0,
+    };
+  }
+
+  // GIF 调色板：5-bit RGB 直方图 + Median Cut，每帧独立调色板
+  function getColorBoxStats(colorBox) {
+    let minR = 31, minG = 31, minB = 31;
+    let maxR = 0, maxG = 0, maxB = 0;
+    let weight = 0;
+    for (const color of colorBox.colors) {
+      if (color.r < minR) minR = color.r;
+      if (color.g < minG) minG = color.g;
+      if (color.b < minB) minB = color.b;
+      if (color.r > maxR) maxR = color.r;
+      if (color.g > maxG) maxG = color.g;
+      if (color.b > maxB) maxB = color.b;
+      weight += color.count;
+    }
+    colorBox.minR = minR; colorBox.minG = minG; colorBox.minB = minB;
+    colorBox.maxR = maxR; colorBox.maxG = maxG; colorBox.maxB = maxB;
+    colorBox.weight = weight;
+    colorBox.rangeR = maxR - minR; colorBox.rangeG = maxG - minG; colorBox.rangeB = maxB - minB;
+    colorBox.maxRange = Math.max(colorBox.rangeR, colorBox.rangeG, colorBox.rangeB);
+    colorBox.score = colorBox.maxRange * Math.sqrt(weight);
+    return colorBox;
+  }
+
+  async function quantizeCanvas(context, width, height, task) {
+    let imageData = context.getImageData(0, 0, width, height);
+    const pixels = imageData.data;
+    const pixelCount = width * height;
+    const histogram = new Uint32Array(32768);
+
+    for (let pixel = 0, dataIndex = 0; pixel < pixelCount; pixel += 1, dataIndex += 4) {
+      const red = pixels[dataIndex] >>> 3;
+      const green = pixels[dataIndex + 1] >>> 3;
+      const blue = pixels[dataIndex + 2] >>> 3;
+      histogram[(red << 10) | (green << 5) | blue] += 1;
+      if (pixel > 0 && pixel % UGOIRA_GIF_YIELD_PIXELS === 0) { throwIfCanceled(task); await sleep(0); }
+    }
+
+    let colors = [];
+    for (let key = 0; key < histogram.length; key += 1) {
+      const count = histogram[key];
+      if (!count) continue;
+      colors.push({ key, r: (key >>> 10) & 31, g: (key >>> 5) & 31, b: key & 31, count });
+    }
+
+    if (colors.length === 0) { imageData = null; throw new Error('当前动图帧没有有效像素'); }
+
+    let colorBoxes = [getColorBoxStats({ colors })];
+
+    while (colorBoxes.length < 256) {
+      let splitIndex = -1;
+      let bestScore = -1;
+      for (let index = 0; index < colorBoxes.length; index += 1) {
+        const box = colorBoxes[index];
+        if (box.colors.length < 2 || box.maxRange === 0) continue;
+        if (box.score > bestScore) { bestScore = box.score; splitIndex = index; }
+      }
+      if (splitIndex < 0) break;
+
+      const box = colorBoxes[splitIndex];
+      let channel = 'r';
+      if (box.rangeG > box.rangeR && box.rangeG >= box.rangeB) channel = 'g';
+      else if (box.rangeB > box.rangeR && box.rangeB > box.rangeG) channel = 'b';
+
+      box.colors.sort((a, b) => a[channel] - b[channel]);
+
+      const halfWeight = box.weight / 2;
+      let accumulated = 0;
+      let cutIndex = 0;
+      for (; cutIndex < box.colors.length - 1; cutIndex += 1) {
+        accumulated += box.colors[cutIndex].count;
+        if (accumulated >= halfWeight) { cutIndex += 1; break; }
+      }
+      cutIndex = Math.max(1, Math.min(cutIndex, box.colors.length - 1));
+
+      const leftColors = box.colors.slice(0, cutIndex);
+      const rightColors = box.colors.slice(cutIndex);
+      colorBoxes.splice(splitIndex, 1, getColorBoxStats({ colors: leftColors }), getColorBoxStats({ colors: rightColors }));
+      if (colorBoxes.length % 16 === 0) { throwIfCanceled(task); await sleep(0); }
+    }
+
+    const palette = new Uint8Array(colorBoxes.length * 3);
+    const colorMap = new Uint8Array(32768);
+
+    for (let paletteIndex = 0; paletteIndex < colorBoxes.length; paletteIndex += 1) {
+      const box = colorBoxes[paletteIndex];
+      let redSum = 0, greenSum = 0, blueSum = 0, total = 0;
+      for (const color of box.colors) {
+        redSum += (color.r * 8 + 4) * color.count;
+        greenSum += (color.g * 8 + 4) * color.count;
+        blueSum += (color.b * 8 + 4) * color.count;
+        total += color.count;
+        colorMap[color.key] = paletteIndex;
+      }
+      palette[paletteIndex * 3] = Math.round(redSum / total);
+      palette[paletteIndex * 3 + 1] = Math.round(greenSum / total);
+      palette[paletteIndex * 3 + 2] = Math.round(blueSum / total);
+    }
+
+    const indices = new Uint8Array(pixelCount);
+    for (let pixel = 0, dataIndex = 0; pixel < pixelCount; pixel += 1, dataIndex += 4) {
+      const key = ((pixels[dataIndex] >>> 3) << 10) | ((pixels[dataIndex + 1] >>> 3) << 5) | (pixels[dataIndex + 2] >>> 3);
+      indices[pixel] = colorMap[key];
+      if (pixel > 0 && pixel % UGOIRA_GIF_YIELD_PIXELS === 0) { throwIfCanceled(task); await sleep(0); }
+    }
+
+    imageData = null; colors = null; colorBoxes = null;
+    return { indices, palette };
+  }
+
+  class GifDataBlockWriter {
+    constructor(parts) { this.parts = parts; this.buffer = new Uint8Array(255); this.length = 0; }
+    writeByte(value) {
+      this.buffer[this.length] = value & 0xff;
+      this.length += 1;
+      if (this.length === 255) this.flush();
+    }
+    flush() {
+      if (!this.length) return;
+      const block = new Uint8Array(this.length + 1);
+      block[0] = this.length;
+      block.set(this.buffer.subarray(0, this.length), 1);
+      this.parts.push(block);
+      this.length = 0;
+    }
+    finish() { this.flush(); this.parts.push(new Uint8Array([0])); this.buffer = null; }
+  }
+
+  async function encodeGifLzw(indices, minCodeSize, dataWriter, task) {
+    const clearCode = 1 << minCodeSize;
+    const endCode = clearCode + 1;
+    const dictionary = new Map();
+    let nextCode = endCode + 1;
+    let codeSize = minCodeSize + 1;
+    let bitBuffer = 0;
+    let bitLength = 0;
+
+    const writeCode = (code) => {
+      bitBuffer = (bitBuffer | (code << bitLength)) >>> 0;
+      bitLength += codeSize;
+      while (bitLength >= 8) {
+        dataWriter.writeByte(bitBuffer & 0xff);
+        bitBuffer >>>= 8;
+        bitLength -= 8;
+      }
+    };
+
+    writeCode(clearCode);
+
+    if (!indices.length) {
+      writeCode(endCode);
+      if (bitLength > 0) dataWriter.writeByte(bitBuffer & 0xff);
+      dataWriter.finish();
+      return;
+    }
+
+    let prefix = indices[0];
+    for (let index = 1; index < indices.length; index += 1) {
+      const suffix = indices[index];
+      const key = (prefix << 8) | suffix;
+      const foundCode = dictionary.get(key);
+      if (foundCode !== undefined) {
+        prefix = foundCode;
+      } else {
+        writeCode(prefix);
+        if (nextCode < 4096) {
+          dictionary.set(key, nextCode);
+          nextCode += 1;
+          if (nextCode > (1 << codeSize) && codeSize < 12) codeSize += 1;
+        } else {
+          writeCode(clearCode);
+          dictionary.clear();
+          nextCode = endCode + 1;
+          codeSize = minCodeSize + 1;
+        }
+        prefix = suffix;
+      }
+      if (index % UGOIRA_GIF_YIELD_PIXELS === 0) { throwIfCanceled(task); await sleep(0); }
+    }
+
+    writeCode(prefix);
+    writeCode(endCode);
+    if (bitLength > 0) dataWriter.writeByte(bitBuffer & 0xff);
+    dataWriter.finish();
+    dictionary.clear();
+  }
+
+  class GifWriter {
+    constructor(width, height) {
+      if (width > 65535 || height > 65535) throw new Error('GIF 尺寸超过格式限制');
+      this.width = width;
+      this.height = height;
+      this.parts = [];
+      this.finished = false;
+      this.parts.push(new TextEncoder().encode('GIF89a'));
+      this.writeUint16(width);
+      this.writeUint16(height);
+      this.parts.push(new Uint8Array([0x70, 0x00, 0x00]));
+      // NETSCAPE2.0：循环次数 0 表示无限循环
+      this.parts.push(new Uint8Array([
+        0x21, 0xff, 0x0b,
+        0x4e, 0x45, 0x54, 0x53, 0x43, 0x41,
+        0x50, 0x45, 0x32, 0x2e, 0x30,
+        0x03, 0x01, 0x00, 0x00, 0x00,
+      ]));
+    }
+    writeUint16(value) {
+      this.parts.push(new Uint8Array([value & 0xff, (value >>> 8) & 0xff]));
+    }
+    async addFrame(context, delay, task) {
+      if (this.finished) throw new Error('GIF 编码器已经结束');
+      let quantized = await quantizeCanvas(context, this.width, this.height, task);
+      try {
+        const colorCount = quantized.palette.length / 3;
+        let tableSize = 2;
+        let tableBits = 1;
+        while (tableSize < colorCount && tableSize < 256) { tableSize <<= 1; tableBits += 1; }
+
+        const table = new Uint8Array(tableSize * 3);
+        table.set(quantized.palette);
+        const minCodeSize = Math.max(2, tableBits);
+        const delayCs = Math.max(2, Math.min(65535, Math.round((Number(delay) || 100) / 10)));
+
+        // Graphic Control Extension
+        this.parts.push(new Uint8Array([
+          0x21, 0xf9, 0x04, 0x00,
+          delayCs & 0xff, (delayCs >>> 8) & 0xff,
+          0x00, 0x00,
+        ]));
+        // Image Descriptor（使用本帧本地调色板）
+        this.parts.push(new Uint8Array([
+          0x2c,
+          0x00, 0x00, 0x00, 0x00,
+          this.width & 0xff, (this.width >>> 8) & 0xff,
+          this.height & 0xff, (this.height >>> 8) & 0xff,
+          0x80 | (tableBits - 1),
+        ]));
+        this.parts.push(table);
+        this.parts.push(new Uint8Array([minCodeSize]));
+        const dataWriter = new GifDataBlockWriter(this.parts);
+        await encodeGifLzw(quantized.indices, minCodeSize, dataWriter, task);
+      } finally {
+        if (quantized) { quantized.indices = null; quantized.palette = null; quantized = null; }
+      }
+    }
+    finish() {
+      if (this.finished) throw new Error('GIF 编码器已经结束');
+      this.finished = true;
+      this.parts.push(new Uint8Array([0x3b]));
+      const blob = new Blob(this.parts, { type: 'image/gif' });
+      this.parts.length = 0;
+      this.parts = null;
+      return blob;
+    }
+    dispose() {
+      if (this.parts) this.parts.length = 0;
+      this.parts = null;
+      this.finished = true;
+    }
+  }
+
+  // 逐帧解压/解码/量化/LZW 编码，不缓存全部帧
+  async function convertUgoiraToGif(pid, meta, zipBytes, task) {
+    let zipEntries = null;
+    let canvas = null;
+    let context = null;
+    let firstImage = null;
+    let gifWriter = null;
+    let resultBlob = null;
+
+    try {
+      zipEntries = parseZipDirectory(zipBytes);
+
+      const firstEntry = findZipEntry(zipEntries, meta.frames[0].file);
+      if (!firstEntry) throw new Error(`ZIP 中找不到首帧：${meta.frames[0].file}`);
+
+      throwIfCanceled(task);
+      let firstFrameData = await extractZipEntry(zipBytes, firstEntry);
+      let firstFrameBlob = new Blob([firstFrameData], {
+        type: /\.png$/i.test(firstEntry.name) ? 'image/png' : 'image/jpeg',
+      });
+      firstFrameData = null;
+      firstImage = await decodeFrame(firstFrameBlob);
+      firstFrameBlob = null;
+
+      const imageSize = getImageSize(firstImage);
+      const width = imageSize.width;
+      const height = imageSize.height;
+
+      if (!width || !height) throw new Error('无法识别动图帧尺寸');
+      if (width * height > UGOIRA_GIF_MAX_PIXELS) {
+        throw new Error(`动图分辨率过大（${width}×${height}），为避免浏览器内存溢出已停止转换`);
+      }
+
+      canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      context = canvas.getContext('2d', { willReadFrequently: true });
+      if (!context) throw new Error('无法创建 GIF 转换画布');
+
+      gifWriter = new GifWriter(width, height);
+
+      for (let index = 0; index < meta.frames.length; index += 1) {
+        throwIfCanceled(task);
+        const frame = meta.frames[index];
+        let frameData = null;
+        let frameBlob = null;
+        let frameImage = null;
+
+        if (task) {
+          task.note = `正在解压并编码gif ${index + 1}/${meta.frames.length}`;
+          renderTasks();
+        }
+
+        try {
+          if (index === 0) {
+            frameImage = firstImage;
+            firstImage = null;
+          } else {
+            const frameEntry = findZipEntry(zipEntries, frame.file);
+            if (!frameEntry) throw new Error(`ZIP 中找不到第 ${index + 1} 帧：${frame.file}`);
+            frameData = await extractZipEntry(zipBytes, frameEntry);
+            frameBlob = new Blob([frameData], {
+              type: /\.png$/i.test(frameEntry.name) ? 'image/png' : 'image/jpeg',
+            });
+            frameData = null;
+            frameImage = await decodeFrame(frameBlob);
+            frameBlob = null;
+          }
+
+          const frameSize = getImageSize(frameImage);
+          if (frameSize.width !== width || frameSize.height !== height) {
+            throw new Error(`第 ${index + 1} 帧尺寸与首帧不一致`);
+          }
+
+          // 以白色作为透明像素的底色，保证 GIF 画面稳定
+          context.fillStyle = '#ffffff';
+          context.fillRect(0, 0, width, height);
+          context.drawImage(frameImage, 0, 0, width, height);
+
+          await gifWriter.addFrame(context, frame.delay, task);
+        } finally {
+          if (frameImage && typeof frameImage.close === 'function') frameImage.close();
+          frameImage = null; frameBlob = null; frameData = null;
+          context.clearRect(0, 0, width, height);
+        }
+      }
+
+      throwIfCanceled(task);
+      resultBlob = gifWriter.finish();
+      gifWriter = null;
+      log('GIF 编码完成:', { pid, frameCount: meta.frames.length, width, height, size: resultBlob.size });
+      return resultBlob;
+    } finally {
+      if (firstImage && typeof firstImage.close === 'function') firstImage.close();
+      firstImage = null;
+      if (context && canvas) context.clearRect(0, 0, canvas.width, canvas.height);
+      context = null;
+      if (canvas) { canvas.width = 0; canvas.height = 0; }
+      canvas = null;
+      if (gifWriter) gifWriter.dispose();
+      gifWriter = null;
+      if (zipEntries) zipEntries.clear();
+      zipEntries = null;
+      await sleep(0);
+    }
+  }
+
+  // 动图下载主流程：下载资源 → 释放队列槽位 → 后台编码 GIF
+  async function runUgoiraDownload(task, release) {
+    const pid = task.pid;
+    task.ugoira = true;
+    task.note = '正在下载动图资源';
+    renderTasks();
+
+    const meta = await fetchUgoiraMeta(pid);
+    throwIfCanceled(task);
+
+    let zipBytes = await downloadUgoiraZip(meta.zipUrl, pid, task);
+    throwIfCanceled(task);
+    task._abort = null;
+
+    if (!zipBytes || zipBytes.length < 22 || !(zipBytes[0] === 0x50 && zipBytes[1] === 0x4b)) {
+      zipBytes = null;
+      throw new Error('服务器返回内容不是有效 ZIP，可能需重新登录或检查作品权限');
+    }
+
+    // 配置关闭自动编码：直接下载原始帧压缩包 + 帧序列信息(JSON)
+    if (!ENCODE_UGOIRA_GIF_RESOLVED) {
+      if (typeof release === 'function') release();
+      const zipBlob = new Blob([zipBytes], { type: 'application/zip' });
+      zipBytes = null;
+      saveBlob(zipBlob, `${pid}_ugoira.zip`);
+      const info = {
+        pid,
+        ugoiraZip: meta.zipUrl,
+        mimeType: meta.mimeType,
+        frameCount: meta.frames.length,
+        frames: meta.frames,
+      };
+      saveBlob(
+        new Blob([JSON.stringify(info, null, 2)], { type: 'application/json' }),
+        `${pid}_ugoira_frames.json`
+      );
+      log('动图原始资源下载完成:', pid, meta.frames.length);
+      task.note = '';
+      renderTasks();
+      return;
+    }
+
+    // 资源已下载完成：立即释放并发下载名额，后续任务可开始下载；
+    // GIF 编码在本任务内继续进行，但不再占用下载队列。
+    if (typeof release === 'function') release();
+
+    const gifBlob = await (async () => {
+      try {
+        return await convertUgoiraToGif(pid, meta, zipBytes, task);
+      } finally {
+        zipBytes = null;
+      }
+    })();
+
+    throwIfCanceled(task);
+    saveBlob(gifBlob, `${pid}_ugoira.gif`);
+    log('动图 GIF 下载完成:', pid, gifBlob.size);
+    task.note = '';
+    renderTasks();
+  }
+
   const tasks = [];
   let runningCount = 0;
   let taskSeq = 0;
@@ -618,30 +1326,39 @@
       if (!task) break;
       task.status = 'running';
       runningCount++;
-      runTask(task).finally(() => {
+      task._slotReleased = false;
+      // 释放并发下载名额：资源下载完成后可提前调用，编码阶段不再占用名额。
+      const release = () => {
+        if (task._slotReleased) return;
+        task._slotReleased = true;
         runningCount--;
         renderTasks();
         pump();
+      };
+      task._releaseSlot = release;
+      runTask(task, release).catch((e) => {
+        console.error('[advanced-pixiv] 任务异常：', e);
+        release();
       });
     }
     renderTasks();
   }
 
-  async function runTask(task) {
+  async function runTask(task, release) {
     try {
-      await runDownload(task);
+      await runDownload(task, release);
       if (task.canceled) { task.status = 'canceled'; return; }
       task.status = 'done';
     } catch (e) {
       console.error('[advanced-pixiv] 任务失败：', e);
       if (e && e.aborted) { task.status = 'canceled'; }
-      else if (e && e.ugoira) { task.status = 'failed'; task.error = '动图暂不支持'; task.ugoira = true; }
       else if (e && e.network) { task.status = 'failed'; task.error = '网络错误'; }
       else if (e && e.status === 403) { task.status = 'failed'; task.error = 'HTTP 403'; }
       else if (e && e.status === 404) { task.status = 'failed'; task.error = 'HTTP 404'; }
       else { task.status = 'failed'; task.error = (e && e.message) || '失败'; }
     } finally {
       task._abort = null;
+      if (typeof release === 'function') release();
     }
   }
 
@@ -671,10 +1388,6 @@
     const t = tasks.find((x) => x.id === id);
     if (!t) return;
     if (t.status !== 'failed') return;
-    if (t.ugoira) {
-      log('动图任务不支持重试:', t.pid);
-      return;
-    }
     t.status = 'queued';
     t.progress = 0;
     t.total = 0;
@@ -702,7 +1415,7 @@
     ).length;
   }
 
-  async function runDownload(task) {
+  async function runDownload(task, release) {
     const pid = task.pid;
     const illust = resolveIllust(pid);
     if (!illust) throw new Error('未找到作品数据，请刷新页面后重试');
@@ -711,7 +1424,11 @@
     const ugoira = isUgoiraIllust(illust);
     log('task start:', pid, { ugoira, fromDom: !!illust._fromDom, format: FORMAT });
 
-    if (ugoira) throw Object.assign(new Error('动图作品暂不支持下载'), { ugoira: true });
+    // 动图：转换为 GIF 下载（复用原下载按钮，不再单独提供入口）
+    if (ugoira) {
+      await runUgoiraDownload(task, release);
+      return;
+    }
 
     const pages = buildImagePages(illust);
     if (!pages.length) throw new Error('未解析到任何图片地址');
@@ -966,7 +1683,7 @@
       return '下载中';
     }
     if (t.status === 'canceling') return '取消中…';
-    if (t.status === 'done') return '完成';
+    if (t.status === 'done') return t.ugoira ? '已完成' : '完成';
     if (t.status === 'canceled') return '已取消';
     if (t.status === 'failed') return '失败：' + (t.error || '');
     return t.status;
@@ -1023,7 +1740,7 @@
         b.textContent = '取消';
         b.dataset.taskId = t.id;
         li.appendChild(b);
-      } else if (t.status === 'failed' && !t.ugoira) {
+      } else if (t.status === 'failed') {
         const b = document.createElement('button');
         b.type = 'button';
         b.className = 'pxdl-task-retry';
@@ -1053,14 +1770,12 @@
       return;
     }
     fab.dataset.hidden = '0';
+    fab.dataset.disabled = '0';
+    fab.disabled = false;
     if (ugoira === true) {
-      fab.dataset.disabled = '1';
-      fab.disabled = true;
-      fab.title = '动图作品暂不支持下载';
-      fab.setAttribute('aria-label', '动图作品暂不支持下载');
+      fab.title = '下载动图 GIF';
+      fab.setAttribute('aria-label', '下载动图 GIF');
     } else {
-      fab.dataset.disabled = '0';
-      fab.disabled = false;
       fab.title = '下载图片';
       fab.setAttribute('aria-label', '下载图片');
     }
@@ -2697,7 +3412,7 @@
    * ========================================================= */
 
   window.__PIXIV_DL__ = {
-    version: '4.8.0',
+    version: '5.1.0',
     archiveFormat: FORMAT,
     selectors: SELECTORS,
     tasks,
@@ -2733,7 +3448,7 @@
   };
 
   window.__PXHR__ = {
-    version: '4.8.0',
+    version: '5.1.0',
     selectors: SELECTORS,
     extractPid,
     scan: scanHistory,
@@ -2761,7 +3476,7 @@
     debug() {
       const items = Array.from(document.querySelectorAll(SELECTORS.historyItem));
       return {
-        version: '4.8.0',
+        version: '5.1.0',
         url: location.href,
         historyHeaderExists: !!document.querySelector(SELECTORS.historyHeader),
         historyItemCount: items.length,
@@ -2779,12 +3494,12 @@
   };
 
   window.__PIXIV_PID__ = {
-    version: '4.8.0',
+    version: '5.1.0',
     mode: () => pidSearchMode,
   };
 
   window.__PIXIV_TAG__ = {
-    version: '4.8.0',
+    version: '5.1.0',
     mode: () => ({
       visible: !!document.getElementById(TAG_ENTRY_LI_ID),
       open: tagPopupOpen,
