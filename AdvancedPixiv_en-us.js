@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AdvancedPixivEN
 // @namespace    https://pixiv.net/
-// @version      5.1.0
+// @version      5.2.0
 // @description  Download images from Pixiv illustration/manga pages with automatic multi-page packaging and automatic Ugoira-to-GIF encoding / Unlock restricted browsing history links / PID quick search / Tag quick search
 // @author       MCcreeper_0, DeepSeek, ChatGPT
 // @match        https://www.pixiv.net/*
@@ -499,7 +499,51 @@
     return (c ^ 0xffffffff) >>> 0;
   }
 
-  function makeZip(entries) {
+  // Native DEFLATE (deflate-raw) support probe: checked once, falls back to Store entirely if unavailable
+  const DEFLATE_RAW_SUPPORTED = (() => {
+    try {
+      if (typeof CompressionStream === 'undefined') return false;
+      new CompressionStream('deflate-raw');
+      return true;
+    } catch (e) {
+      return false;
+    }
+  })();
+
+  // Compress a single Uint8Array with native CompressionStream (deflate-raw); returns the compressed Uint8Array
+  async function deflateRaw(bytes) {
+    const cs = new CompressionStream('deflate-raw');
+    const writer = cs.writable.getWriter();
+    const reader = cs.readable.getReader();
+    const chunks = [];
+    let total = 0;
+    let ok = false;
+    // Read concurrently with writing to avoid backpressure deadlock
+    const readAll = (async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        total += value.length;
+      }
+    })();
+    try {
+      await writer.write(bytes);
+      await writer.close();
+      await readAll;
+      ok = true;
+    } finally {
+      if (!ok) { try { reader.cancel(); } catch (e) { /* ignore */ } }
+      try { reader.releaseLock(); } catch (e) { /* ignore */ }
+      try { writer.releaseLock(); } catch (e) { /* ignore */ }
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.length; }
+    return out;
+  }
+
+  async function makeZip(entries) {
     const enc = new TextEncoder();
     const localChunks = [], centralChunks = [];
     let offset = 0;
@@ -509,25 +553,47 @@
 
     for (const e of entries) {
       const nameBytes = enc.encode(e.name);
-      const data = e.data, size = data.length, crc = crc32(data);
+      let raw = e.data instanceof Uint8Array ? e.data : new Uint8Array(e.data);
+      const size = raw.length;
+      const crc = crc32(raw);
+
+      // Choose compression per file: DEFLATE when it shrinks the data (method 8), otherwise Store (method 0)
+      let method = 0;
+      let payload = raw;
+      if (DEFLATE_RAW_SUPPORTED) {
+        try {
+          const z = await deflateRaw(raw);
+          if (z && z.length < size) { method = 8; payload = z; }
+        } catch (err) {
+          // Any per-file compression error safely falls back to Store so the whole ZIP task never fails
+          log('DEFLATE compression failed, falling back to Store for this file:', e.name, err);
+          method = 0;
+          payload = raw;
+        }
+      }
+      const compSize = payload.length;
 
       const lh = new DataView(new ArrayBuffer(30));
       lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true);
-      lh.setUint16(8, 0, true); lh.setUint16(10, dosTime, true); lh.setUint16(12, dosDate, true);
-      lh.setUint32(14, crc, true); lh.setUint32(18, size, true); lh.setUint32(22, size, true);
+      lh.setUint16(8, method, true); lh.setUint16(10, dosTime, true); lh.setUint16(12, dosDate, true);
+      lh.setUint32(14, crc, true); lh.setUint32(18, compSize, true); lh.setUint32(22, size, true);
       lh.setUint16(26, nameBytes.length, true); lh.setUint16(28, 0, true);
-      localChunks.push(new Uint8Array(lh.buffer), nameBytes, data);
+      localChunks.push(new Uint8Array(lh.buffer), nameBytes, payload);
 
       const ch = new DataView(new ArrayBuffer(46));
       ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true);
-      ch.setUint16(8, 0x0800, true); ch.setUint16(10, 0, true); ch.setUint16(12, dosTime, true);
-      ch.setUint16(14, dosDate, true); ch.setUint32(16, crc, true); ch.setUint32(20, size, true);
+      ch.setUint16(8, 0x0800, true); ch.setUint16(10, method, true); ch.setUint16(12, dosTime, true);
+      ch.setUint16(14, dosDate, true); ch.setUint32(16, crc, true); ch.setUint32(20, compSize, true);
       ch.setUint32(24, size, true); ch.setUint16(28, nameBytes.length, true); ch.setUint16(30, 0, true);
       ch.setUint16(32, 0, true); ch.setUint16(34, 0, true); ch.setUint16(36, 0, true);
       ch.setUint32(38, 0, true); ch.setUint32(42, offset, true);
       centralChunks.push(new Uint8Array(ch.buffer), nameBytes);
 
-      offset += 30 + nameBytes.length + size;
+      offset += 30 + nameBytes.length + compSize;
+
+      // Release this file's temporary references; compressed data already lives in localChunks
+      payload = null;
+      raw = null;
     }
 
     const cdStart = offset;
@@ -589,11 +655,11 @@
     return new Blob(chunks, { type: 'application/x-tar' });
   }
 
-  function makeArchive(entries) {
+  async function makeArchive(entries) {
     if (FORMAT === 'tar') {
       return { blob: makeTar(entries), ext: 'tar', mime: 'application/x-tar' };
     }
-    return { blob: makeZip(entries), ext: 'zip', mime: 'application/zip' };
+    return { blob: await makeZip(entries), ext: 'zip', mime: 'application/zip' };
   }
 
   function saveBlob(blob, filename) {
@@ -1452,7 +1518,7 @@
     if (task.canceled) return;
     task.note = 'Packaging';
     renderTasks();
-    const { blob, ext } = makeArchive(entries);
+    const { blob, ext } = await makeArchive(entries);
     saveBlob(blob, `${pid}.${ext}`);
     task.note = '';
     renderTasks();
@@ -3327,7 +3393,7 @@
    * ========================================================= */
 
   window.__PIXIV_DL__ = {
-    version: '5.1.0',
+    version: '5.2.0',
     archiveFormat: FORMAT,
     selectors: SELECTORS,
     tasks,
@@ -3363,7 +3429,7 @@
   };
 
   window.__PXHR__ = {
-    version: '5.1.0',
+    version: '5.2.0',
     selectors: SELECTORS,
     extractPid,
     scan: scanHistory,
@@ -3391,7 +3457,7 @@
     debug() {
       const items = Array.from(document.querySelectorAll(SELECTORS.historyItem));
       return {
-        version: '5.1.0',
+        version: '5.2.0',
         url: location.href,
         historyHeaderExists: !!document.querySelector(SELECTORS.historyHeader),
         historyItemCount: items.length,
@@ -3409,12 +3475,12 @@
   };
 
   window.__PIXIV_PID__ = {
-    version: '5.1.0',
+    version: '5.2.0',
     mode: () => pidSearchMode,
   };
 
   window.__PIXIV_TAG__ = {
-    version: '5.1.0',
+    version: '5.2.0',
     mode: () => ({
       visible: !!document.getElementById(TAG_ENTRY_LI_ID),
       open: tagPopupOpen,

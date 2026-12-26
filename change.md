@@ -1,3 +1,14 @@
+## v5.2.0
+
+### 新增
+
+- 多图 ZIP 打包支持原生 DEFLATE 压缩（`CompressionStream('deflate-raw')`）：逐文件比较压缩前后大小，压缩更小时以 deflate（method 8）写入，否则回退 Store（method 0）
+
+### 优化
+
+- `makeZip` / `makeArchive` 改为异步，打包流程正确 `await`；浏览器不支持 DEFLATE 或单文件压缩异常时自动回退 Store，保证下载任务不失败
+- 逐个文件压缩并及时释放临时引用，降低打包过程内存占用
+
 ## v5.1.0
 
 ### 新增
