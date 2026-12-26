@@ -567,15 +567,15 @@
       const size = raw.length;
       const crc = crc32(raw);
 
-      // 逐个文件选择压缩方式：DEFLATE 更小时用 method 8，否则 Store（method 0）
+      // 所有文件一律采用 DEFLATE 压缩（method 8），仅在不支持或压缩失败时回退 Store（method 0）
       let method = 0;
       let payload = raw;
       if (DEFLATE_RAW_SUPPORTED) {
         try {
           const z = await deflateRaw(raw);
-          if (z && z.length < size) { method = 8; payload = z; }
+          if (z) { method = 8; payload = z; }
         } catch (err) {
-          // 任意文件压缩异常都安全回退 Store，保证整个 ZIP 任务不失败
+          // 压缩异常时安全回退 Store，保证整个 ZIP 任务不失败
           log('DEFLATE 压缩失败，本文件回退 Store:', e.name, err);
           method = 0;
           payload = raw;

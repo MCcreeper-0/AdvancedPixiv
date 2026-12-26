@@ -557,15 +557,15 @@
       const size = raw.length;
       const crc = crc32(raw);
 
-      // Choose compression per file: DEFLATE when it shrinks the data (method 8), otherwise Store (method 0)
+      // Always compress every file with DEFLATE (method 8); fall back to Store (method 0) only when unavailable or on compression failure
       let method = 0;
       let payload = raw;
       if (DEFLATE_RAW_SUPPORTED) {
         try {
           const z = await deflateRaw(raw);
-          if (z && z.length < size) { method = 8; payload = z; }
+          if (z) { method = 8; payload = z; }
         } catch (err) {
-          // Any per-file compression error safely falls back to Store so the whole ZIP task never fails
+          // On compression error, safely fall back to Store so the whole ZIP task never fails
           log('DEFLATE compression failed, falling back to Store for this file:', e.name, err);
           method = 0;
           payload = raw;
