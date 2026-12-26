@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AdvancedPixivEN
 // @namespace    https://pixiv.net/
-// @version      5.2.0
+// @version      5.2.1
 // @description  Download images from Pixiv illustration/manga pages with automatic multi-page packaging and automatic Ugoira-to-GIF encoding / Unlock restricted browsing history links / PID quick search / Tag quick search
 // @author       MCcreeper_0, DeepSeek, ChatGPT
 // @match        https://www.pixiv.net/*
@@ -557,15 +557,15 @@
       const size = raw.length;
       const crc = crc32(raw);
 
-      // Choose compression per file: DEFLATE when it shrinks the data (method 8), otherwise Store (method 0)
+      // Always compress every file with DEFLATE (method 8); fall back to Store (method 0) only when unavailable or on compression failure
       let method = 0;
       let payload = raw;
       if (DEFLATE_RAW_SUPPORTED) {
         try {
           const z = await deflateRaw(raw);
-          if (z && z.length < size) { method = 8; payload = z; }
+          if (z) { method = 8; payload = z; }
         } catch (err) {
-          // Any per-file compression error safely falls back to Store so the whole ZIP task never fails
+          // On compression error, safely fall back to Store so the whole ZIP task never fails
           log('DEFLATE compression failed, falling back to Store for this file:', e.name, err);
           method = 0;
           payload = raw;
@@ -3393,7 +3393,7 @@
    * ========================================================= */
 
   window.__PIXIV_DL__ = {
-    version: '5.2.0',
+    version: '5.2.1',
     archiveFormat: FORMAT,
     selectors: SELECTORS,
     tasks,
@@ -3429,7 +3429,7 @@
   };
 
   window.__PXHR__ = {
-    version: '5.2.0',
+    version: '5.2.1',
     selectors: SELECTORS,
     extractPid,
     scan: scanHistory,
@@ -3457,7 +3457,7 @@
     debug() {
       const items = Array.from(document.querySelectorAll(SELECTORS.historyItem));
       return {
-        version: '5.2.0',
+        version: '5.2.1',
         url: location.href,
         historyHeaderExists: !!document.querySelector(SELECTORS.historyHeader),
         historyItemCount: items.length,
@@ -3475,12 +3475,12 @@
   };
 
   window.__PIXIV_PID__ = {
-    version: '5.2.0',
+    version: '5.2.1',
     mode: () => pidSearchMode,
   };
 
   window.__PIXIV_TAG__ = {
-    version: '5.2.0',
+    version: '5.2.1',
     mode: () => ({
       visible: !!document.getElementById(TAG_ENTRY_LI_ID),
       open: tagPopupOpen,
