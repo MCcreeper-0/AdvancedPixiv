@@ -36,7 +36,7 @@ Please read this before using AdvancedPixiv. By installing or using the script, 
 
 A download button is added to the lower-left corner of illustration and manga artwork pages.
 
-- Single-image artworks are downloaded directly. Multi-page artworks are automatically packaged as **ZIP** by default, or **TAR** if configured, before saving. All ZIP entries are compressed with native DEFLATE, falling back to store only when DEFLATE is unavailable or compression fails.
+- Single-image artworks are downloaded directly. Multi-page artworks are automatically packaged as **ZIP** by default, or **TAR**/**7z** if configured, before saving. All ZIP entries are compressed with native DEFLATE, falling back to store only when DEFLATE is unavailable or compression fails; 7z is an optional solid high-compression format that requires the separate AdvancedPixiv 7z extension.
 - Ugoira animations are automatically encoded to **GIF** by the script (built-in, dependency-free encoder). If the `ENCODE_UGOIRA_GIF` option is disabled, the original frame archive (`.zip`) and frame sequence info (`.json`) are downloaded instead, so you can encode lossless animations (e.g. webp) with other tools.
 - A simple task queue is included: up to two downloads run at the same time, and the task panel lets you view progress, cancel tasks, retry failed ones, and clear completed records.
 - Image retrieval uses multiple fallback strategies so it can better cope with dynamic page changes and loading behavior.
@@ -161,6 +161,8 @@ const ENCODE_UGOIRA_GIF = true;
 - **Novel browsing-history records cannot currently be unlocked.**
 - Features depend on Pixiv's current page structure. Some features may need adaptation after Pixiv updates its site. You can report issues through the debugging interfaces or the feedback channel.
 - Packaging uses a built-in implementation. All ZIP entries are compressed with native DEFLATE; it falls back to no compression only when DEFLATE is unavailable or compression fails. Extended formats such as ZIP64 are not currently supported.
+- 7z is an optional LZMA2 solid-compression format (requires the AdvancedPixiv 7z extension). Because images are already compressed, 7z only yields a noticeable size reduction when packaging a large number of images at once.
+- The 7z extension script is provided by ChatGPT; our thanks to ChatGPT.
 - Clicking history records navigates in the current page, which interrupts ongoing download tasks. A prompt is shown before leaving the page.
 - This script only enhances the web browsing experience. It does not provide login bypass or bulk-scraping capabilities. Please respect Pixiv's and authors' usage terms when downloading.
 

@@ -1,3 +1,13 @@
+## v5.3.0
+
+### 新增
+
+- 多图打包新增可选 7z 格式（`ARCHIVE_FORMAT='7z'`）：通过 postMessage 交由独立的 AdvancedPixiv 7z 高压缩扩展（LZMA2 固实压缩）处理，主脚本自身不引入任何外部扩展或 WASM；未检测到扩展或初始化失败时自动回退 ZIP；由于图片本身已经压缩，7z 仅在单次打包大量图片时压缩收益才显著
+
+### 致谢
+
+- 7z 扩展脚本（`AdvancedPixiv_7z_Extension.js`）由 ChatGPT 提供，谨此致谢
+
 ## v5.2.1
 
 ### 修复

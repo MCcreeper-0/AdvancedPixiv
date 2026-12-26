@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AdvancedPixiv
 // @namespace    https://pixiv.net/
-// @version      5.2.1
+// @version      5.3.0
 // @description  为Pixiv插画/漫画作品页提供图片下载-自动打包多图-自动编码动图为gif / 解锁浏览历史记录跳转限制 / PID搜索功能 / Tag快速搜索
 // @author       MCcreeper_0, DeepSeek, ChatGPT
 // @match        https://www.pixiv.net/*
@@ -22,8 +22,9 @@
    * 用户配置
    * ========================================================= */
 
-  // 多图打包格式：'zip'（默认）或 'tar'
-  const ARCHIVE_FORMAT = 'zip'; // String: 'zip'/'tar'
+  // 多图打包格式：'zip'（默认）、'tar' 或 '7z'
+  // 7z 需要额外安装 AdvancedPixiv 7z 高压缩扩展
+  const ARCHIVE_FORMAT = 'zip'; // String: 'zip'/'tar'/'7z'
 
   // 是否持久化保存「标签收藏」到 localStorage（false 时仅本次会话有效）
   const SAVE_TAG_FAVORITES = true; // Boolean: true/false / String: 'true'/'false'/'1'/'0'
@@ -118,7 +119,12 @@
    * ========================================================= */
 
   const _fmt = String(ARCHIVE_FORMAT || '').toLowerCase();
-  const FORMAT = (_fmt === 'tar' || _fmt === 'zip') ? _fmt : 'zip';
+
+  const FORMAT = (
+    _fmt === 'tar' ||
+    _fmt === 'zip' ||
+    _fmt === '7z'
+  ) ? _fmt : 'zip';
 
   const log = (...a) => console.log('[advanced-pixiv]', ...a);
   const warn = (...a) => console.warn('[advanced-pixiv]', ...a);
@@ -665,10 +671,327 @@
     return new Blob(chunks, { type: 'application/x-tar' });
   }
 
-  async function makeArchive(entries) {
+  /* =========================================================
+   * 模块 A 扩展：7z 固实压缩通信
+   * 由独立 AdvancedPixiv 7z 扩展负责实际压缩
+   * ========================================================= */
+
+  const AP7Z_CHANNEL = 'advancedpixiv-7z-v1';
+  let ap7zRequestSeq = 0;
+
+  function make7zArchive(entries, task) {
+    return new Promise((resolve, reject) => {
+      if (task && task.canceled) {
+        reject(Object.assign(new Error('canceled'), { aborted: true }));
+        return;
+      }
+
+      const requestId = `ap7z-${Date.now()}-${++ap7zRequestSeq}`;
+      let phase = 'probing';
+      let timer = null;
+      let settled = false;
+
+      function send(type, extra, transfer) {
+        const message = Object.assign({
+          channel: AP7Z_CHANNEL,
+          sender: 'main',
+          type,
+          requestId,
+        }, extra || {});
+
+        if (transfer && transfer.length) {
+          window.postMessage(message, location.origin, transfer);
+        } else {
+          window.postMessage(message, location.origin);
+        }
+      }
+
+      function cleanup() {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+
+        window.removeEventListener('message', onMessage);
+
+        if (task && task._abort === abortRequest) {
+          task._abort = null;
+        }
+      }
+
+      function finish(callback, value) {
+        if (settled) return;
+
+        settled = true;
+        cleanup();
+        callback(value);
+      }
+
+      function setTimer(ms, callback) {
+        if (timer !== null) clearTimeout(timer);
+        timer = setTimeout(callback, ms);
+      }
+
+      // 只能在图片数据尚未转移时安全回退 ZIP。
+      function fallbackToZip(reason) {
+        try {
+          send('cancel');
+        } catch (error) {
+          /* ignore */
+        }
+
+        if (task) {
+          task.note = reason || '7z 扩展不可用，回退 ZIP';
+          renderTasks();
+        }
+
+        finish(resolve, null);
+      }
+
+      function abortRequest() {
+        try {
+          send('cancel');
+        } catch (error) {
+          /* ignore */
+        }
+
+        finish(
+          reject,
+          Object.assign(new Error('canceled'), { aborted: true })
+        );
+      }
+
+      function onMessage(event) {
+        if (event.origin !== location.origin) return;
+
+        const message = event.data;
+
+        if (
+          !message ||
+          message.channel !== AP7Z_CHANNEL ||
+          message.sender !== 'addon' ||
+          message.requestId !== requestId
+        ) {
+          return;
+        }
+
+        // 扩展正在排队或初始化。
+        if (message.type === 'loading') {
+          if (phase === 'probing') {
+            phase = 'loading';
+
+            setTimer(120000, () => {
+              fallbackToZip('7z 引擎初始化超时，回退 ZIP');
+            });
+          }
+
+          if (task) {
+            task.note = message.stage || '正在初始化 7z 引擎';
+            renderTasks();
+          }
+
+          return;
+        }
+
+        // 扩展不存在或初始化失败。
+        if (message.type === 'unavailable') {
+          if (phase === 'probing' || phase === 'loading') {
+            fallbackToZip(
+              (message.message || '7z 扩展不可用') + '，回退 ZIP'
+            );
+          } else {
+            finish(
+              reject,
+              new Error(message.message || '7z 扩展不可用')
+            );
+          }
+
+          return;
+        }
+
+        // 7z 引擎就绪，开始传递原始图片数据。
+        if (message.type === 'ready' && phase === 'loading') {
+          phase = 'compressing';
+
+          if (task) {
+            task.note = '正在传输图片数据到 7z Worker';
+            renderTasks();
+          }
+
+          const files = [];
+          const transfer = [];
+          const transferredBuffers = new Set();
+
+          try {
+            for (const entry of entries) {
+              if (
+                !(entry.data instanceof Uint8Array) ||
+                !entry.data.length
+              ) {
+                throw new Error(
+                  '待压缩文件数据无效：' + entry.name
+                );
+              }
+
+              const data = entry.data;
+              let buffer;
+
+              // 尽可能直接转移原始 ArrayBuffer，避免额外复制。
+              // 如果不是完整视图，或者底层 buffer 已被使用，则复制。
+              if (
+                data.byteOffset === 0 &&
+                data.byteLength === data.buffer.byteLength &&
+                !transferredBuffers.has(data.buffer)
+              ) {
+                buffer = data.buffer;
+              } else {
+                buffer = data.slice().buffer;
+              }
+
+              transferredBuffers.add(buffer);
+              transfer.push(buffer);
+
+              files.push({
+                name: entry.name,
+                data: buffer
+              });
+            }
+
+            send('compress', { files }, transfer);
+
+          } catch (error) {
+            try {
+              send('cancel');
+            } catch (ignored) {
+              /* ignore */
+            }
+
+            finish(reject, error);
+            return;
+          }
+
+          if (task) {
+            task.note = '正在执行 LZMA2 固实压缩';
+            renderTasks();
+          }
+
+          // 最长压缩时间：30 分钟。
+          setTimer(30 * 60 * 1000, () => {
+            try {
+              send('cancel');
+            } catch (error) {
+              /* ignore */
+            }
+
+            finish(
+              reject,
+              new Error('7z 压缩超过 30 分钟，已终止任务')
+            );
+          });
+
+          return;
+        }
+
+        // 接收压缩进度。
+        if (message.type === 'progress' && phase === 'compressing') {
+          if (task) {
+            const percent = Number(message.percent);
+            const stage = message.stage || '正在执行 7z 固实压缩';
+
+            task.note = Number.isFinite(percent) && percent > 0
+              ? `${stage} ${Math.min(100, Math.round(percent))}%`
+              : stage;
+
+            renderTasks();
+          }
+
+          return;
+        }
+
+        // 接收压缩结果。
+        if (message.type === 'result' && phase === 'compressing') {
+          const buffer = message.buffer;
+
+          if (
+            !(buffer instanceof ArrayBuffer) ||
+            buffer.byteLength < 32
+          ) {
+            finish(
+              reject,
+              new Error('7z 扩展返回了无效压缩数据')
+            );
+
+            return;
+          }
+
+          // 7z 文件固定签名：37 7A BC AF 27 1C
+          const signature = new Uint8Array(buffer, 0, 6);
+          const expected = [
+            0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c
+          ];
+
+          for (let i = 0; i < expected.length; i++) {
+            if (signature[i] !== expected[i]) {
+              finish(
+                reject,
+                new Error('压缩结果不是有效的 7z 文件')
+              );
+              return;
+            }
+          }
+
+          finish(resolve, {
+            blob: new Blob(
+              [buffer],
+              { type: 'application/x-7z-compressed' }
+            ),
+            ext: '7z',
+            mime: 'application/x-7z-compressed'
+          });
+
+          return;
+        }
+
+        // 开始压缩后发生错误，直接报告失败。
+        // 不尝试使用已转移的原始图片数据回退 ZIP。
+        if (message.type === 'error' && phase === 'compressing') {
+          finish(
+            reject,
+            new Error(message.message || '7z 压缩失败')
+          );
+        }
+      }
+
+      if (task) task._abort = abortRequest;
+
+      window.addEventListener('message', onMessage);
+
+      // 询问扩展是否存在。
+      send('probe');
+
+      // 2.5 秒没有收到扩展响应，判定未安装。
+      setTimer(2500, () => {
+        if (phase === 'probing') {
+          fallbackToZip('未检测到 7z 扩展，回退 ZIP');
+        }
+      });
+    });
+  }
+
+  async function makeArchive(entries, task) {
     if (FORMAT === 'tar') {
       return { blob: makeTar(entries), ext: 'tar', mime: 'application/x-tar' };
     }
+
+    if (FORMAT === '7z') {
+      const archive = await make7zArchive(entries, task);
+
+      // 扩展未安装或 WASM 初始化失败，回退现有 ZIP。
+      if (archive) return archive;
+
+      warn('7z 扩展不可用，已回退到现有 ZIP 打包');
+    }
+
     return { blob: await makeZip(entries), ext: 'zip', mime: 'application/zip' };
   }
 
@@ -1527,7 +1850,10 @@
     if (task.canceled) return;
     task.note = '打包中';
     renderTasks();
-    const { blob, ext } = await makeArchive(entries);
+    const { blob, ext } = await makeArchive(entries, task);
+
+    if (task.canceled) return;
+
     saveBlob(blob, `${pid}.${ext}`);
     task.note = '';
     renderTasks();
@@ -3478,7 +3804,7 @@
    * ========================================================= */
 
   window.__PIXIV_DL__ = {
-    version: '5.2.1',
+    version: '5.3.0',
     archiveFormat: FORMAT,
     selectors: SELECTORS,
     tasks,
@@ -3514,7 +3840,7 @@
   };
 
   window.__PXHR__ = {
-    version: '5.2.1',
+    version: '5.3.0',
     selectors: SELECTORS,
     extractPid,
     scan: scanHistory,
@@ -3542,7 +3868,7 @@
     debug() {
       const items = Array.from(document.querySelectorAll(SELECTORS.historyItem));
       return {
-        version: '5.2.1',
+        version: '5.3.0',
         url: location.href,
         historyHeaderExists: !!document.querySelector(SELECTORS.historyHeader),
         historyItemCount: items.length,
@@ -3560,12 +3886,12 @@
   };
 
   window.__PIXIV_PID__ = {
-    version: '5.2.1',
+    version: '5.3.0',
     mode: () => pidSearchMode,
   };
 
   window.__PIXIV_TAG__ = {
-    version: '5.2.1',
+    version: '5.3.0',
     mode: () => ({
       visible: !!document.getElementById(TAG_ENTRY_LI_ID),
       open: tagPopupOpen,

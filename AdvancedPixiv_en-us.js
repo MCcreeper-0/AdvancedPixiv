@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AdvancedPixivEN
 // @namespace    https://pixiv.net/
-// @version      5.2.1
+// @version      5.3.0
 // @description  Download images from Pixiv illustration/manga pages with automatic multi-page packaging and automatic Ugoira-to-GIF encoding / Unlock restricted browsing history links / PID quick search / Tag quick search
 // @author       MCcreeper_0, DeepSeek, ChatGPT
 // @match        https://www.pixiv.net/*
@@ -22,8 +22,9 @@
    * User Configuration
    * ========================================================= */
 
-  // Multi-page archive format: 'zip' (default) or 'tar'
-  const ARCHIVE_FORMAT = 'zip'; // String: 'zip'/'tar'
+  // Multi-page archive format: 'zip' (default), 'tar' or '7z'
+  // 7z requires the separate "AdvancedPixiv 7z High-Compression Extension"
+  const ARCHIVE_FORMAT = 'zip'; // String: 'zip'/'tar'/'7z'
 
   // Whether to persist favorite tags to localStorage (if false, valid for current session only)
   const SAVE_TAG_FAVORITES = true; // Boolean: true/false / String: 'true'/'false'/'1'/'0'
@@ -109,7 +110,12 @@
   };
 
   const _fmt = String(ARCHIVE_FORMAT || '').toLowerCase();
-  const FORMAT = (_fmt === 'tar' || _fmt === 'zip') ? _fmt : 'zip';
+
+  const FORMAT = (
+    _fmt === 'tar' ||
+    _fmt === 'zip' ||
+    _fmt === '7z'
+  ) ? _fmt : 'zip';
 
   const log = (...a) => console.log('[advanced-pixiv]', ...a);
   const warn = (...a) => console.warn('[advanced-pixiv]', ...a);
@@ -655,10 +661,327 @@
     return new Blob(chunks, { type: 'application/x-tar' });
   }
 
-  async function makeArchive(entries) {
+  /* =========================================================
+   * Module A extension: 7z solid-compression messaging
+   * Actual compression is performed by the separate AdvancedPixiv 7z extension
+   * ========================================================= */
+
+  const AP7Z_CHANNEL = 'advancedpixiv-7z-v1';
+  let ap7zRequestSeq = 0;
+
+  function make7zArchive(entries, task) {
+    return new Promise((resolve, reject) => {
+      if (task && task.canceled) {
+        reject(Object.assign(new Error('canceled'), { aborted: true }));
+        return;
+      }
+
+      const requestId = `ap7z-${Date.now()}-${++ap7zRequestSeq}`;
+      let phase = 'probing';
+      let timer = null;
+      let settled = false;
+
+      function send(type, extra, transfer) {
+        const message = Object.assign({
+          channel: AP7Z_CHANNEL,
+          sender: 'main',
+          type,
+          requestId,
+        }, extra || {});
+
+        if (transfer && transfer.length) {
+          window.postMessage(message, location.origin, transfer);
+        } else {
+          window.postMessage(message, location.origin);
+        }
+      }
+
+      function cleanup() {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+
+        window.removeEventListener('message', onMessage);
+
+        if (task && task._abort === abortRequest) {
+          task._abort = null;
+        }
+      }
+
+      function finish(callback, value) {
+        if (settled) return;
+
+        settled = true;
+        cleanup();
+        callback(value);
+      }
+
+      function setTimer(ms, callback) {
+        if (timer !== null) clearTimeout(timer);
+        timer = setTimeout(callback, ms);
+      }
+
+      // Safe to fall back to ZIP only before image data has been transferred.
+      function fallbackToZip(reason) {
+        try {
+          send('cancel');
+        } catch (error) {
+          /* ignore */
+        }
+
+        if (task) {
+          task.note = reason || '7z extension unavailable, falling back to ZIP';
+          renderTasks();
+        }
+
+        finish(resolve, null);
+      }
+
+      function abortRequest() {
+        try {
+          send('cancel');
+        } catch (error) {
+          /* ignore */
+        }
+
+        finish(
+          reject,
+          Object.assign(new Error('canceled'), { aborted: true })
+        );
+      }
+
+      function onMessage(event) {
+        if (event.origin !== location.origin) return;
+
+        const message = event.data;
+
+        if (
+          !message ||
+          message.channel !== AP7Z_CHANNEL ||
+          message.sender !== 'addon' ||
+          message.requestId !== requestId
+        ) {
+          return;
+        }
+
+        // Extension is queuing or initializing.
+        if (message.type === 'loading') {
+          if (phase === 'probing') {
+            phase = 'loading';
+
+            setTimer(120000, () => {
+              fallbackToZip('7z engine init timeout, falling back to ZIP');
+            });
+          }
+
+          if (task) {
+            task.note = message.stage || 'Initializing 7z engine';
+            renderTasks();
+          }
+
+          return;
+        }
+
+        // Extension missing or initialization failed.
+        if (message.type === 'unavailable') {
+          if (phase === 'probing' || phase === 'loading') {
+            fallbackToZip(
+              (message.message || '7z extension unavailable') + ', falling back to ZIP'
+            );
+          } else {
+            finish(
+              reject,
+              new Error(message.message || '7z extension unavailable')
+            );
+          }
+
+          return;
+        }
+
+        // 7z engine ready: start transferring the original image data.
+        if (message.type === 'ready' && phase === 'loading') {
+          phase = 'compressing';
+
+          if (task) {
+            task.note = 'Transferring image data to 7z worker';
+            renderTasks();
+          }
+
+          const files = [];
+          const transfer = [];
+          const transferredBuffers = new Set();
+
+          try {
+            for (const entry of entries) {
+              if (
+                !(entry.data instanceof Uint8Array) ||
+                !entry.data.length
+              ) {
+                throw new Error(
+                  'Invalid file data to compress: ' + entry.name
+                );
+              }
+
+              const data = entry.data;
+              let buffer;
+
+              // Transfer the original ArrayBuffer directly when possible to avoid extra copies.
+              // Otherwise (partial view or buffer already used) make a copy.
+              if (
+                data.byteOffset === 0 &&
+                data.byteLength === data.buffer.byteLength &&
+                !transferredBuffers.has(data.buffer)
+              ) {
+                buffer = data.buffer;
+              } else {
+                buffer = data.slice().buffer;
+              }
+
+              transferredBuffers.add(buffer);
+              transfer.push(buffer);
+
+              files.push({
+                name: entry.name,
+                data: buffer
+              });
+            }
+
+            send('compress', { files }, transfer);
+
+          } catch (error) {
+            try {
+              send('cancel');
+            } catch (ignored) {
+              /* ignore */
+            }
+
+            finish(reject, error);
+            return;
+          }
+
+          if (task) {
+            task.note = 'Running LZMA2 solid compression';
+            renderTasks();
+          }
+
+          // Max compression time: 30 minutes.
+          setTimer(30 * 60 * 1000, () => {
+            try {
+              send('cancel');
+            } catch (error) {
+              /* ignore */
+            }
+
+            finish(
+              reject,
+              new Error('7z compression exceeded 30 minutes, task aborted')
+            );
+          });
+
+          return;
+        }
+
+        // Receive compression progress.
+        if (message.type === 'progress' && phase === 'compressing') {
+          if (task) {
+            const percent = Number(message.percent);
+            const stage = message.stage || 'Running LZMA2 solid compression';
+
+            task.note = Number.isFinite(percent) && percent > 0
+              ? `${stage} ${Math.min(100, Math.round(percent))}%`
+              : stage;
+
+            renderTasks();
+          }
+
+          return;
+        }
+
+        // Receive the compression result.
+        if (message.type === 'result' && phase === 'compressing') {
+          const buffer = message.buffer;
+
+          if (
+            !(buffer instanceof ArrayBuffer) ||
+            buffer.byteLength < 32
+          ) {
+            finish(
+              reject,
+              new Error('7z extension returned invalid compressed data')
+            );
+
+            return;
+          }
+
+          // 7z file fixed signature: 37 7A BC AF 27 1C
+          const signature = new Uint8Array(buffer, 0, 6);
+          const expected = [
+            0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c
+          ];
+
+          for (let i = 0; i < expected.length; i++) {
+            if (signature[i] !== expected[i]) {
+              finish(
+                reject,
+                new Error('Result is not a valid 7z file')
+              );
+              return;
+            }
+          }
+
+          finish(resolve, {
+            blob: new Blob(
+              [buffer],
+              { type: 'application/x-7z-compressed' }
+            ),
+            ext: '7z',
+            mime: 'application/x-7z-compressed'
+          });
+
+          return;
+        }
+
+        // Error after compression started: report failure directly.
+        // Do not fall back to ZIP using the already-transferred image data.
+        if (message.type === 'error' && phase === 'compressing') {
+          finish(
+            reject,
+            new Error(message.message || '7z compression failed')
+          );
+        }
+      }
+
+      if (task) task._abort = abortRequest;
+
+      window.addEventListener('message', onMessage);
+
+      // Ask whether the extension exists.
+      send('probe');
+
+      // No extension response within 2.5s means it is not installed.
+      setTimer(2500, () => {
+        if (phase === 'probing') {
+          fallbackToZip('No 7z extension detected, falling back to ZIP');
+        }
+      });
+    });
+  }
+
+  async function makeArchive(entries, task) {
     if (FORMAT === 'tar') {
       return { blob: makeTar(entries), ext: 'tar', mime: 'application/x-tar' };
     }
+
+    if (FORMAT === '7z') {
+      const archive = await make7zArchive(entries, task);
+
+      // Extension not installed or WASM init failed: fall back to existing ZIP.
+      if (archive) return archive;
+
+      warn('7z extension unavailable, fell back to existing ZIP packaging');
+    }
+
     return { blob: await makeZip(entries), ext: 'zip', mime: 'application/zip' };
   }
 
@@ -1518,7 +1841,10 @@
     if (task.canceled) return;
     task.note = 'Packaging';
     renderTasks();
-    const { blob, ext } = await makeArchive(entries);
+    const { blob, ext } = await makeArchive(entries, task);
+
+    if (task.canceled) return;
+
     saveBlob(blob, `${pid}.${ext}`);
     task.note = '';
     renderTasks();
@@ -3393,7 +3719,7 @@
    * ========================================================= */
 
   window.__PIXIV_DL__ = {
-    version: '5.2.1',
+    version: '5.3.0',
     archiveFormat: FORMAT,
     selectors: SELECTORS,
     tasks,
@@ -3429,7 +3755,7 @@
   };
 
   window.__PXHR__ = {
-    version: '5.2.1',
+    version: '5.3.0',
     selectors: SELECTORS,
     extractPid,
     scan: scanHistory,
@@ -3457,7 +3783,7 @@
     debug() {
       const items = Array.from(document.querySelectorAll(SELECTORS.historyItem));
       return {
-        version: '5.2.1',
+        version: '5.3.0',
         url: location.href,
         historyHeaderExists: !!document.querySelector(SELECTORS.historyHeader),
         historyItemCount: items.length,
@@ -3475,12 +3801,12 @@
   };
 
   window.__PIXIV_PID__ = {
-    version: '5.2.1',
+    version: '5.3.0',
     mode: () => pidSearchMode,
   };
 
   window.__PIXIV_TAG__ = {
-    version: '5.2.1',
+    version: '5.3.0',
     mode: () => ({
       visible: !!document.getElementById(TAG_ENTRY_LI_ID),
       open: tagPopupOpen,
