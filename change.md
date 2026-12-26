@@ -1,8 +1,14 @@
+## v5.2.1
+
+### 修复
+
+- ZIP 打包改为所有文件一律采用原生 DEFLATE 压缩（method 8），仅在浏览器不支持或压缩失败时回退 Store（method 0）
+
 ## v5.2.0
 
 ### 新增
 
-- 多图 ZIP 打包支持原生 DEFLATE 压缩（`CompressionStream('deflate-raw')`）：所有文件一律以 deflate（method 8）压缩，仅在浏览器不支持或压缩失败时回退 Store（method 0）
+- 多图 ZIP 打包支持原生 DEFLATE 压缩（`CompressionStream('deflate-raw')`）：逐文件比较压缩前后大小，压缩更小时以 deflate（method 8）写入，否则回退 Store（method 0）
 
 ### 优化
 

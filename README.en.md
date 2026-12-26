@@ -36,7 +36,7 @@ Please read this before using AdvancedPixiv. By installing or using the script, 
 
 A download button is added to the lower-left corner of illustration and manga artwork pages.
 
-- Single-image artworks are downloaded directly. Multi-page artworks are automatically packaged as **ZIP** by default, or **TAR** if configured, before saving. All ZIP entries are compressed with native DEFLATE, falling back to store only when DEFLATE is unavailable or compression fails.
+- Single-image artworks are downloaded directly. Multi-page artworks are automatically packaged as **ZIP** by default, or **TAR** if configured, before saving. ZIP entries are compressed per-file with native DEFLATE when it shrinks the data, otherwise stored as-is, and automatically fall back to store when DEFLATE is unavailable.
 - Ugoira animations are automatically encoded to **GIF** by the script (built-in, dependency-free encoder). If the `ENCODE_UGOIRA_GIF` option is disabled, the original frame archive (`.zip`) and frame sequence info (`.json`) are downloaded instead, so you can encode lossless animations (e.g. webp) with other tools.
 - A simple task queue is included: up to two downloads run at the same time, and the task panel lets you view progress, cancel tasks, retry failed ones, and clear completed records.
 - Image retrieval uses multiple fallback strategies so it can better cope with dynamic page changes and loading behavior.
@@ -160,7 +160,7 @@ const ENCODE_UGOIRA_GIF = true;
 - **Ugoira animations are encoded to GIF by default** (256-color palette, which may not be lossless). For lossless animation, disable `ENCODE_UGOIRA_GIF` to download the original frames and encode them with other tools (e.g. webp).
 - **Novel browsing-history records cannot currently be unlocked.**
 - Features depend on Pixiv's current page structure. Some features may need adaptation after Pixiv updates its site. You can report issues through the debugging interfaces or the feedback channel.
-- Packaging uses a built-in implementation. All ZIP entries are compressed with native DEFLATE; it falls back to no compression only when DEFLATE is unavailable or compression fails. Extended formats such as ZIP64 are not currently supported.
+- Packaging uses a built-in implementation. ZIP entries are compressed with native DEFLATE when available (falling back to no compression otherwise); extended formats such as ZIP64 are not currently supported.
 - Clicking history records navigates in the current page, which interrupts ongoing download tasks. A prompt is shown before leaving the page.
 - This script only enhances the web browsing experience. It does not provide login bypass or bulk-scraping capabilities. Please respect Pixiv's and authors' usage terms when downloading.
 
