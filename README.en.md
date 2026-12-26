@@ -97,7 +97,8 @@ Pixiv's own "Favorite Tags" can be imported with one click:
 | Highlight | Description |
 |---|---|
 | Multi-level data retrieval | Artwork information is attempted from several sources in order, with fallback options if one source fails |
-| Zero external dependencies | Archive generation logic is built into the script; no extra packaging library is needed |
+| Native compression | ZIP uses the browser-native `CompressionStream('deflate-raw')` to DEFLATE-compress each file; the packaging logic is built in with no extra packaging library |
+| Optional 7z high compression | When needed, multi-page artworks can be packed as 7z (LZMA2 solid compression), performed by the separate 7z extension so the main script stays lean and loads it on demand |
 | Dynamic-page adaptation | Page changes and route switches are monitored, so buttons and features update with the page instead of becoming stale after one click |
 | Manageable download tasks | Downloads have a queue and status, with cancel, retry, and clear support |
 | Stable tag selection state | Checked states do not get lost when the interface re-renders |
@@ -111,7 +112,7 @@ Pixiv's own "Favorite Tags" can be imported with one click:
 ### Installation
 
 1. Install a userscript manager such as [Tampermonkey](https://www.tampermonkey.net/) or Violentmonkey.
-2. Add `AdvancedPixiv_v5.1.0.js` to the manager and enable it.
+2. Add `AdvancedPixiv_v5.3.0.js` to the manager and enable it.
 3. Open [pixiv.net](https://www.pixiv.net/) and use the features on artwork pages, the history page, or the search box.
 
 > The userscript manager must support `GM_xmlhttpRequest` for downloading image resources.
@@ -131,7 +132,7 @@ Pixiv's own "Favorite Tags" can be imported with one click:
 Four common configuration options are available at the top of the script. Edit and save the script for the changes to take effect:
 
 ```js
-// Multi-page packaging format: 'zip' (default) or 'tar'
+// Multi-page packaging format: 'zip' (default), 'tar' or '7z'
 const ARCHIVE_FORMAT = 'zip';
 
 // Whether to save favorite tags in browser local storage
@@ -146,7 +147,7 @@ const ENCODE_UGOIRA_GIF = true;
 
 | Option | Values | Purpose |
 |---|---|---|
-| `ARCHIVE_FORMAT` | `zip` / `tar` | Packaging format for multi-page artworks |
+| `ARCHIVE_FORMAT` | `zip` / `tar` / `7z` | Packaging format for multi-page artworks (7z requires the 7z extension) |
 | `SAVE_TAG_FAVORITES` | `true` / `false` | Whether favorite tags persist across refreshes |
 | `SHOW_SPECIAL_TAGS` | `true` / `false` | Whether special tags are shown in the tag list |
 | `ENCODE_UGOIRA_GIF` | `true` / `false` | Whether Ugoira is auto-encoded to GIF (off downloads original frames + JSON) |
@@ -161,7 +162,7 @@ const ENCODE_UGOIRA_GIF = true;
 - **Novel browsing-history records cannot currently be unlocked.**
 - Features depend on Pixiv's current page structure. Some features may need adaptation after Pixiv updates its site. You can report issues through the debugging interfaces or the feedback channel.
 - Packaging uses a built-in implementation. All ZIP entries are compressed with native DEFLATE; it falls back to no compression only when DEFLATE is unavailable or compression fails. Extended formats such as ZIP64 are not currently supported.
-- 7z is an optional LZMA2 solid-compression format (requires the AdvancedPixiv 7z extension). Because images are already compressed, 7z only yields a noticeable size reduction when packaging a large number of images at once.
+- 7z is an optional LZMA2 solid-compression format (requires the AdvancedPixiv 7z extension). That extension relies on an external library, 7z-wasm (a ~1.6 MB WASM compression engine fetched from a CDN on first use). Because images are already compressed, 7z only yields a noticeable size reduction when packaging a large number of images at once.
 - The 7z extension script is provided by ChatGPT; our thanks to ChatGPT.
 - Clicking history records navigates in the current page, which interrupts ongoing download tasks. A prompt is shown before leaving the page.
 - This script only enhances the web browsing experience. It does not provide login bypass or bulk-scraping capabilities. Please respect Pixiv's and authors' usage terms when downloading.
@@ -184,7 +185,7 @@ The following state interfaces are available in the browser developer tools Cons
 ## 📌 Project Information
 
 - **Project**: AdvancedPixiv
-- **Current Version**: `5.1.0`
+- **Current Version**: `5.3.0`
 - **Platform**: Pixiv Web
 - **Type**: Browser userscript
 - **Authors**: MCcreeper_0, DeepSeek, ChatGPT
